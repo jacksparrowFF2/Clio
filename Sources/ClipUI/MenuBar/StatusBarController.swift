@@ -8,7 +8,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let privacyGuard: PrivacyGuard
     private let storage: any ClipStorageProtocol
-    private let onToggleShelf: () -> Void
+    private let onOpenShelf: () -> Void
     private let isScreenSharingModeEnabled: () -> Bool
     private let onToggleScreenSharingMode: () -> Void
     private let onOpenSettings: () -> Void
@@ -17,7 +17,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     public init(
         privacyGuard: PrivacyGuard,
         storage: any ClipStorageProtocol,
-        onToggleShelf: @escaping () -> Void,
+        onOpenShelf: @escaping () -> Void,
         isScreenSharingModeEnabled: @escaping () -> Bool,
         onToggleScreenSharingMode: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
@@ -26,7 +26,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.privacyGuard = privacyGuard
         self.storage = storage
-        self.onToggleShelf = onToggleShelf
+        self.onOpenShelf = onOpenShelf
         self.isScreenSharingModeEnabled = isScreenSharingModeEnabled
         self.onToggleScreenSharingMode = onToggleScreenSharingMode
         self.onOpenSettings = onOpenSettings
@@ -109,7 +109,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let sharing = isScreenSharingModeEnabled()
         let openItem = NSMenuItem(
             title: sharing ? "历史面板已锁定" : "打开 Clio",
-            action: sharing ? nil : #selector(handleToggleShelf),
+            action: sharing ? nil : #selector(handleOpenShelf),
             keyEquivalent: sharing ? "" : "V"
         )
         openItem.keyEquivalentModifierMask = [.command, .shift]
@@ -174,8 +174,11 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
-    @objc private func handleToggleShelf() {
-        onToggleShelf()
+    @objc private func handleOpenShelf() {
+        // Present after AppKit finishes tracking the status menu.
+        DispatchQueue.main.async { [weak self] in
+            self?.onOpenShelf()
+        }
     }
 
     @objc private func handleToggleScreenSharing() {

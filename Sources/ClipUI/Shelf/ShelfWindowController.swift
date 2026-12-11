@@ -509,7 +509,7 @@ public final class ShelfWindowController: NSObject {
     }
 
     public func show() {
-        guard !isScreenSharingModeEnabled else { return }
+        guard !isScreenSharingModeEnabled, let screen = targetScreen() else { return }
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousFrontmostApp = front
@@ -527,66 +527,30 @@ public final class ShelfWindowController: NSObject {
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
 
-        let screen = targetScreen()
-        let finalFrame = NSRect(
-            x: screen.frame.minX + floatingInset,
-            y: screen.frame.minY + floatingInset,
-            width: screen.frame.width - floatingInset * 2,
-            height: panelHeight
+        let availableFrame = screen.visibleFrame
+        let inset = min(floatingInset, min(availableFrame.width, availableFrame.height) / 4)
+        let frame = NSRect(
+            x: availableFrame.minX + inset,
+            y: availableFrame.minY + inset,
+            width: availableFrame.width - 2 * inset,
+            height: min(panelHeight, availableFrame.height - 2 * inset)
         )
-        let startFrame = NSRect(
-            x: finalFrame.minX,
-            y: finalFrame.minY - 24,
-            width: finalFrame.width,
-            height: finalFrame.height
-        )
+        panel.setFrame(frame, display: true)
+        panel.alphaValue = 1
 
-        panel.setFrame(startFrame, display: false)
-        panel.alphaValue = 0
-
-        // Activate accessory app + makeKeyAndOrderFront so Space / Enter / Cmd+F / IME are 100% received
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        NSApplication.shared.activate()
+        panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(collectionView)
-
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.22
-            ctx.timingFunction = Self.strongEaseOut
-            panel.animator().setFrame(finalFrame, display: true)
-            panel.animator().alphaValue = 1
-        }
-
         installMonitors()
     }
 
     public func hide(restoreFocus: Bool = true) {
-        quickLookController.closeIfVisible()
-        removeMonitors()
-        isCommandHeld = false
-        guard panel.isVisible else { return }
-
-        let currentFrame = panel.frame
-        let endFrame = NSRect(
-            x: currentFrame.minX,
-            y: currentFrame.minY - 18,
-            width: currentFrame.width,
-            height: currentFrame.height
-        )
-
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            ctx.timingFunction = Self.strongEaseOut
-            panel.animator().setFrame(endFrame, display: true)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            Task { @MainActor in
-                guard let self, self.panel.alphaValue < 0.05 else { return }
-                self.panel.orderOut(nil)
-                if restoreFocus {
-                    self.previousFrontmostApp?.activate()
-                }
-            }
-        })
+        let wasVisible = panel.isVisible
+        hideImmediately()
+        if wasVisible && restoreFocus {
+            previousFrontmostApp?.activate()
+        }
     }
 
     public func reloadIfVisible() {
@@ -1131,11 +1095,11 @@ public final class ShelfWindowController: NSObject {
 
     // MARK: - Screen & Event Monitors
 
-    private func targetScreen() -> NSScreen {
+    private func targetScreen() -> NSScreen? {
         let mouseLocation = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
             ?? NSScreen.main
-            ?? NSScreen.screens[0]
+            ?? NSScreen.screens.first
     }
 
     private func installMonitors() {

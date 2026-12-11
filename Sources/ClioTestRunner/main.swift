@@ -475,15 +475,29 @@ let tests: [(name: String, body: @MainActor () throws -> Void)] = [
         try assertEqual(urls?.map(\.path), paths)
     }),
 
-    ("Shelf: screen sharing mode hides the shelf and blocks reopening", {
+    ("Shelf: opens at full opacity inside the visible display and locks for screen sharing", {
         let (db, dir) = try makeTempDB()
         defer { try? FileManager.default.removeItem(at: dir) }
         let executor = PasteExecutor(storage: db, monitor: nil)
         let shelf = ShelfWindowController(storage: db, pasteExecutor: executor)
         defer { shelf.setScreenSharingModeEnabled(true) }
 
+        guard let panel = NSApp.windows.compactMap({ $0 as? ShelfPanel }).first else {
+            throw AssertionError(message: "Expected a shelf panel")
+        }
         shelf.show()
         try assertTrue(shelf.isVisible)
+        try assertEqual(panel.alphaValue, 1)
+        try assertTrue(NSScreen.screens.contains { $0.visibleFrame.contains(panel.frame) })
+        shelf.show()
+        try assertTrue(shelf.isVisible, "Opening from the menu must leave the panel visible")
+
+        shelf.toggle()
+        try assertTrue(!shelf.isVisible)
+        shelf.toggle()
+        try assertTrue(shelf.isVisible)
+        try assertEqual(panel.alphaValue, 1)
+
         shelf.setScreenSharingModeEnabled(true)
         try assertTrue(!shelf.isVisible)
         shelf.toggle()
@@ -491,6 +505,7 @@ let tests: [(name: String, body: @MainActor () throws -> Void)] = [
         shelf.setScreenSharingModeEnabled(false)
         shelf.show()
         try assertTrue(shelf.isVisible)
+        try assertEqual(panel.alphaValue, 1)
     }),
 
     ("VisionOCRWorker: local Apple Vision offline text recognition", {

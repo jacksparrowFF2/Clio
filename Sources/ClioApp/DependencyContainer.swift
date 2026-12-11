@@ -76,8 +76,8 @@ final class DependencyContainer {
         self.statusBarController = StatusBarController(
             privacyGuard: privacyGuard,
             storage: storage,
-            onToggleShelf: { [weak shelf] in
-                shelf?.toggle()
+            onOpenShelf: { [weak shelf] in
+                shelf?.show()
             },
             isScreenSharingModeEnabled: { [weak shelf] in
                 shelf?.isScreenSharingModeEnabled ?? false
