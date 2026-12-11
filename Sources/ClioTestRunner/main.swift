@@ -3,9 +3,11 @@ import ClipCapture
 import ClipCore
 import ClipEnrichment
 import ClipStorage
+import ClipUI
 import CoreGraphics
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 
 // MARK: - Minimal Zero-Macro Test Harness (CLT-safe)
@@ -85,9 +87,32 @@ func makeTextPNG(text: String) -> Data {
     return rep.representation(using: .png, properties: [:])!
 }
 
+final class PreviewTestURLProtocol: URLProtocol, @unchecked Sendable {
+    static let pageRequests = OSAllocatedUnfairLock(initialState: 0)
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "clio-test.invalid"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let isPage = url.path == "/preview"
+        if isPage { Self.pageRequests.withLock { $0 += 1 } }
+        let status = isPage ? 200 : 404
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if isPage { client?.urlProtocol(self, didLoad: Data("<title>Opt-in preview</title>".utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 // MARK: - Test Cases
 
-let tests: [(name: String, body: () throws -> Void)] = [
+let tests: [(name: String, body: @MainActor () throws -> Void)] = [
     ("PrivacyGuard: concealed, transient, 1Password, internal & blacklist", {
         let g = PrivacyGuard(ignoredBundleIDs: ["com.1password.1password", "com.apple.Passwords"])
         try assertTrue(g.shouldIgnore(pasteboardTypes: ["public.utf8-plain-text", "org.nspasteboard.ConcealedType"], sourceBundleID: "com.apple.Safari"))
@@ -317,46 +342,155 @@ let tests: [(name: String, body: () throws -> Void)] = [
         try assertEqual(parsed.faviconURL?.absoluteString, "https://clio.example.com/img/favicon.png")
     }),
 
-    ("ClipStorage: StorageStats & Backup Export/Import (.zip) round-trip", {
-        let (db1, dir1) = try makeTempDB()
-        let (db2, dir2) = try makeTempDB()
-        let zipURL = FileManager.default.temporaryDirectory.appendingPathComponent("ClioBackupTest-\(UUID().uuidString).zip")
+    ("Link metadata: disabled for new and existing settings, opt-in permits a request", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let defaults = try JSONDecoder().decode(ClioSettings.self, from: Data("{}".utf8))
+        try assertEqual(defaults.fetchLinkPreviews, false)
+        try assertEqual(ClioSettings().fetchLinkPreviews, false)
+        let optedIn = ClioSettings(fetchLinkPreviews: true)
+        let encoded = try JSONEncoder().encode(optedIn)
+        try assertEqual(try JSONDecoder().decode(ClioSettings.self, from: encoded).fetchLinkPreviews, true)
+
+        let url = URL(string: "https://clio-test.invalid/preview")!
+        let item = try db.upsertClip(NewClipPayload(
+            contentHash: "test-preview", contentType: .link, title: "test",
+            plainText: url.absoluteString, representations: [], timestamp: 100
+        )).item
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PreviewTestURLProtocol.self]
+        let enabled = OSAllocatedUnfairLock(initialState: false)
+        let worker = LinkMetadataWorker(
+            storage: db, configuration: config, isEnabled: { enabled.withLock { $0 } }
+        )
+        worker.enqueueLinkMetadata(for: item, url: url)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        try assertEqual(PreviewTestURLProtocol.pageRequests.withLock { $0 }, 0)
+
+        enabled.withLock { $0 = true }
+        let updated = DispatchSemaphore(value: 0)
+        worker.onMetadataUpdated = { _ in updated.signal() }
+        worker.enqueueLinkMetadata(for: item, url: url)
+        try assertEqual(updated.wait(timeout: .now() + 4) == .success, true)
+        try assertEqual(PreviewTestURLProtocol.pageRequests.withLock { $0 }, 1)
+        try assertEqual(try db.fetchHistory().first?.previewMeta.linkTitle, "Opt-in preview")
+    }),
+
+    ("ClipStorage: backup preserves duplicate entries, pins and blobs across repeated imports", {
+        let (source, sourceDir) = try makeTempDB()
+        let (target, targetDir) = try makeTempDB()
+        let zipURL = sourceDir.appendingPathComponent("backup.zip")
         defer {
-            try? FileManager.default.removeItem(at: dir1)
-            try? FileManager.default.removeItem(at: dir2)
-            try? FileManager.default.removeItem(at: zipURL)
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: targetDir)
         }
 
         let bigBlob = Data(repeating: 0x5A, count: 72 * 1024)
-        let item = try db1.upsertClip(NewClipPayload(
-            contentHash: "hash-backup-1",
-            contentType: .text,
-            title: "Backup Item",
-            plainText: "Backup Roundtrip Payload",
-            representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: bigBlob)],
-            timestamp: 5000
-        )).item
-        let board = try db1.createPinboard(name: "归档", colorHex: "#AF52DE")
-        try db1.addItem(item.id, toPinboard: board.id)
-
-        let stats = try db1.storageStats()
-        try assertEqual(stats.itemCount, 1)
+        let board = try source.createPinboard(name: "归档", colorHex: "#AF52DE")
+        var policy = DeduplicationPolicy.default
+        policy.strategy = .disabled
+        var ids = Set<String>()
+        for timestamp in [5000.0, 5001.0] {
+            let item = try source.upsertClip(NewClipPayload(
+                contentHash: "hash-backup-1",
+                contentType: .text,
+                title: "Backup Item",
+                plainText: "Backup Roundtrip Payload",
+                representations: [ClipRepresentationInput(uti: "public.utf8-plain-text", data: bigBlob)],
+                timestamp: timestamp
+            ), policy: policy).item
+            ids.insert(item.id)
+            try source.addItem(item.id, toPinboard: board.id)
+        }
+        let stats = try source.storageStats()
+        try assertEqual(stats.itemCount, 2)
         try assertEqual(stats.pinboardCount, 1)
-        try assertTrue(stats.blobsBytes >= 72 * 1024, "Expected blobsBytes >= 72KB")
+        try assertTrue(stats.blobsBytes >= 72 * 1024)
 
-        try db1.exportBackup(to: zipURL)
-        try assertTrue(FileManager.default.fileExists(atPath: zipURL.path))
+        try Data("old export".utf8).write(to: zipURL)
+        try source.exportBackup(to: zipURL)
+        let report = try target.importBackup(from: zipURL)
+        try assertEqual(report, BackupImportReport(importedItems: 2, importedPinboards: 1))
+        try assertEqual(try target.fetchPinboards().map(\.id), [board.id])
+        let restored = try target.fetchItems(inPinboard: board.id, contentType: nil, limit: 10, offset: 0)
+        try assertEqual(Set(restored.map(\.id)), ids)
 
-        let importReport = try db2.importBackup(from: zipURL)
-        try assertEqual(importReport.importedItems, 1)
-        try assertEqual(importReport.importedPinboards, 1)
+        let editedID = restored[0].id
+        try target.updatePlainText(itemID: editedID, newText: "local edit")
+        let repeated = try target.importBackup(from: zipURL)
+        try assertEqual(repeated, BackupImportReport(importedItems: 0, importedPinboards: 0))
+        try assertEqual(try target.fetchHistory().count, 2)
+        for item in restored {
+            let reps = try target.fetchRepresentations(forItemID: item.id)
+            try assertEqual(reps.count, 1)
+            let expected = item.id == editedID ? Data("local edit".utf8) : bigBlob
+            try assertEqual(try target.loadRepresentationData(reps[0]), expected)
+        }
+    }),
 
-        let restoredBoards = try db2.fetchPinboards()
-        try assertEqual(restoredBoards.count, 1)
-        let restoredItems = try db2.fetchItems(inPinboard: restoredBoards[0].id, contentType: nil, limit: 10, offset: 0)
-        try assertEqual(restoredItems.count, 1)
-        let restoredReps = try db2.fetchRepresentations(forItemID: restoredItems[0].id)
-        try assertEqual(try db2.loadRepresentationData(restoredReps[0]), bigBlob)
+    ("PasteExecutor: missing history leaves a named pasteboard unchanged", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let image = try db.upsertClip(NewClipPayload(
+            contentHash: "missing-image", contentType: .image, title: "Image",
+            representations: [ClipRepresentationInput(uti: "public.png", data: Data(repeating: 1, count: 80 * 1024))],
+            timestamp: 100
+        )).item
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("Blobs"))
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        try assertTrue(pasteboard.setString("existing content", forType: .string))
+        let previousChangeCount = pasteboard.changeCount
+        let executor = PasteExecutor(storage: db, monitor: nil, moveToTopOnPaste: false)
+        var result: PasteResult?
+        executor.execute(
+            item: image, mode: .originalFormat, simulatePaste: false,
+            targetApplication: nil, pasteboard: pasteboard
+        ) { result = $0 }
+
+        guard case .failed = result else { throw AssertionError(message: "Expected paste to report missing content") }
+        try assertEqual(pasteboard.changeCount, previousChangeCount)
+        try assertEqual(pasteboard.string(forType: .string), "existing content")
+
+        executor.execute(
+            item: image, mode: .plainText, simulatePaste: false,
+            targetApplication: nil, pasteboard: pasteboard
+        ) { result = $0 }
+        try assertEqual(result, .copiedOnly)
+        try assertEqual(pasteboard.string(forType: .string), "Image")
+
+        let paths = ["/tmp/clio-a.txt", "/tmp/clio b.txt"]
+        let fileItem = try db.upsertClip(NewClipPayload(
+            contentHash: "paste-files", contentType: .file, title: "Files",
+            previewMeta: PreviewMetadata(filePaths: paths), representations: [], timestamp: 101
+        )).item
+        executor.execute(
+            item: fileItem, mode: .originalFormat, simulatePaste: false,
+            targetApplication: nil, pasteboard: pasteboard
+        ) { result = $0 }
+        try assertEqual(result, .copiedOnly)
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        try assertEqual(urls?.map(\.path), paths)
+    }),
+
+    ("Shelf: screen sharing mode hides the shelf and blocks reopening", {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let executor = PasteExecutor(storage: db, monitor: nil)
+        let shelf = ShelfWindowController(storage: db, pasteExecutor: executor)
+        defer { shelf.setScreenSharingModeEnabled(true) }
+
+        shelf.show()
+        try assertTrue(shelf.isVisible)
+        shelf.setScreenSharingModeEnabled(true)
+        try assertTrue(!shelf.isVisible)
+        shelf.toggle()
+        try assertTrue(!shelf.isVisible)
+        shelf.setScreenSharingModeEnabled(false)
+        shelf.show()
+        try assertTrue(shelf.isVisible)
     }),
 
     ("VisionOCRWorker: local Apple Vision offline text recognition", {

@@ -144,6 +144,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
     public var moveToTopOnPaste: Bool
     public var pasteDelayMilliseconds: Int
     public var hideFromScreenCapture: Bool
+    public var fetchLinkPreviews: Bool
     public var toggleShelfHotKey: HotKeyCombo
 
     public static let defaultIgnoredBundleIDs: Set<String> = [
@@ -165,6 +166,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
         moveToTopOnPaste: Bool = true,
         pasteDelayMilliseconds: Int = 70,
         hideFromScreenCapture: Bool = true,
+        fetchLinkPreviews: Bool = false,
         toggleShelfHotKey: HotKeyCombo = .defaultToggleShelf
     ) {
         self.ignoredBundleIDs = ignoredBundleIDs
@@ -173,6 +175,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
         self.moveToTopOnPaste = moveToTopOnPaste
         self.pasteDelayMilliseconds = pasteDelayMilliseconds
         self.hideFromScreenCapture = hideFromScreenCapture
+        self.fetchLinkPreviews = fetchLinkPreviews
         self.toggleShelfHotKey = toggleShelfHotKey
     }
 
@@ -184,6 +187,7 @@ public struct ClioSettings: Codable, Sendable, Equatable {
         self.moveToTopOnPaste = try c.decodeIfPresent(Bool.self, forKey: .moveToTopOnPaste) ?? true
         self.pasteDelayMilliseconds = try c.decodeIfPresent(Int.self, forKey: .pasteDelayMilliseconds) ?? 70
         self.hideFromScreenCapture = try c.decodeIfPresent(Bool.self, forKey: .hideFromScreenCapture) ?? true
+        self.fetchLinkPreviews = try c.decodeIfPresent(Bool.self, forKey: .fetchLinkPreviews) ?? false
         self.toggleShelfHotKey = try c.decodeIfPresent(HotKeyCombo.self, forKey: .toggleShelfHotKey) ?? .defaultToggleShelf
     }
 }

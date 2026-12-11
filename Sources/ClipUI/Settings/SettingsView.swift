@@ -19,6 +19,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var moveToTopOnPaste: Bool
     @Published var pasteDelayMs: Double
     @Published var hideFromScreenCapture: Bool
+    @Published var fetchLinkPreviews: Bool
     @Published var ignoredBundleIDs: [String]
     @Published var newBundleIDInput: String = ""
     @Published var toggleShelfHotKey: HotKeyCombo
@@ -62,6 +63,7 @@ final class SettingsViewModel: ObservableObject {
         self.moveToTopOnPaste = s.moveToTopOnPaste
         self.pasteDelayMs = Double(s.pasteDelayMilliseconds)
         self.hideFromScreenCapture = s.hideFromScreenCapture
+        self.fetchLinkPreviews = s.fetchLinkPreviews
         self.ignoredBundleIDs = s.ignoredBundleIDs.sorted()
         self.toggleShelfHotKey = s.toggleShelfHotKey
         self.dedupStrategy = s.deduplicationPolicy.strategy
@@ -153,9 +155,11 @@ final class SettingsViewModel: ObservableObject {
 
     func savePrivacySettings() {
         let hide = hideFromScreenCapture
+        let fetchPreviews = fetchLinkPreviews
         let bundles = Set(ignoredBundleIDs)
         settingsStore.update { s in
             s.hideFromScreenCapture = hide
+            s.fetchLinkPreviews = fetchPreviews
             s.ignoredBundleIDs = bundles
         }
     }
@@ -1146,9 +1150,9 @@ struct SettingsView: View {
             SettingsCard(title: "屏幕共享与录屏隐私", icon: "eye.slash.fill", iconColor: Color(red: 0.49, green: 0.23, blue: 0.93)) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("录屏与会议共享时自动隐藏悬浮条")
+                        Text("在支持的录屏方式中隐藏悬浮条")
                             .font(.system(size: 13, weight: .medium))
-                        Text("开启后 CleanShot、Zoom、飞书投屏均无法捕获 Clio 窗口")
+                        Text("部分录屏工具仍能捕获窗口。共享前可从菜单栏开启「屏幕共享模式」，关闭并锁定历史面板。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
@@ -1158,6 +1162,19 @@ struct SettingsView: View {
                         .toggleStyle(.switch)
                         .onChange(of: viewModel.hideFromScreenCapture) { _, _ in viewModel.savePrivacySettings() }
                 }
+            }
+
+            SettingsCard(title: "网页链接预览", icon: "link", iconColor: .blue) {
+                Toggle(isOn: $viewModel.fetchLinkPreviews) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自动联网获取新链接的标题和图片")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("开启后，复制链接会访问完整网址（含查询参数），也可能访问图片所在网站。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: viewModel.fetchLinkPreviews) { _, _ in viewModel.savePrivacySettings() }
             }
 
             SettingsCard(title: "忽略应用黑名单", icon: "shield.lefthalf.filled", iconColor: Color(red: 0.94, green: 0.27, blue: 0.27)) {

@@ -1138,28 +1138,32 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         let snapshotDBURL = stagingDir.appendingPathComponent("clio.sqlite")
         try dbPool.writeWithoutTransaction { db in
             try db.execute(sql: "VACUUM INTO ?", arguments: [snapshotDBURL.path])
+            if fm.fileExists(atPath: blobStore.blobsDirectory.path) {
+                try fm.copyItem(at: blobStore.blobsDirectory, to: stagingDir.appendingPathComponent("Blobs"))
+            }
+            if fm.fileExists(atPath: blobStore.thumbnailsDirectory.path) {
+                try fm.copyItem(at: blobStore.thumbnailsDirectory, to: stagingDir.appendingPathComponent("Thumbnails"))
+            }
         }
 
-        if fm.fileExists(atPath: blobStore.blobsDirectory.path) {
-            try fm.copyItem(at: blobStore.blobsDirectory, to: stagingDir.appendingPathComponent("Blobs"))
-        }
-        if fm.fileExists(atPath: blobStore.thumbnailsDirectory.path) {
-            try fm.copyItem(at: blobStore.thumbnailsDirectory, to: stagingDir.appendingPathComponent("Thumbnails"))
-        }
-
-        if fm.fileExists(atPath: zipURL.path) {
-            try fm.removeItem(at: zipURL)
-        }
+        let pendingZIP = zipURL.deletingLastPathComponent()
+            .appendingPathComponent(".ClioBackup-\(UUID().uuidString).zip")
+        defer { try? fm.removeItem(at: pendingZIP) }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        proc.arguments = ["-c", "-k", "--sequesterRsrc", stagingDir.path, zipURL.path]
+        proc.arguments = ["-c", "-k", "--sequesterRsrc", stagingDir.path, pendingZIP.path]
         try proc.run()
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else {
             throw NSError(domain: "ClioBackup", code: Int(proc.terminationStatus), userInfo: [
                 NSLocalizedDescriptionKey: "压缩备份文件失败 (ditto exit \(proc.terminationStatus))"
             ])
+        }
+        if fm.fileExists(atPath: zipURL.path) {
+            _ = try fm.replaceItemAt(zipURL, withItemAt: pendingZIP)
+        } else {
+            try fm.moveItem(at: pendingZIP, to: zipURL)
         }
     }
 
@@ -1187,16 +1191,6 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
             ])
         }
 
-        // Copy blobs & thumbnails into live directories (non-destructive merge)
-        let srcBlobs = stagingDir.appendingPathComponent("Blobs")
-        if fm.fileExists(atPath: srcBlobs.path) {
-            try Self.mergeDirectory(from: srcBlobs, to: blobStore.blobsDirectory)
-        }
-        let srcThumbs = stagingDir.appendingPathComponent("Thumbnails")
-        if fm.fileExists(atPath: srcThumbs.path) {
-            try Self.mergeDirectory(from: srcThumbs, to: blobStore.thumbnailsDirectory)
-        }
-
         let sourceQueue = try DatabaseQueue(path: srcDBURL.path)
         let (srcItems, srcReps, srcBoards, srcBoardItems) = try sourceQueue.read { sdb in
             let items = try Row.fetchAll(sdb, sql: "SELECT * FROM clip_items")
@@ -1210,20 +1204,15 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
         var importedPinboards = 0
 
         try dbPool.write { db in
-            var idMap: [String: String] = [:]
+            var insertedItemIDs = Set<String>()
             let hasDedupKey = srcItems.first?.columnNames.contains("dedup_key") ?? false
             let hasDupCount = srcItems.first?.columnNames.contains("duplicate_count") ?? false
 
             for row in srcItems {
                 let srcID: String = row["id"]
                 let hash: String = row["content_hash"]
-                if let existingID = try String.fetchOne(db, sql: "SELECT id FROM clip_items WHERE content_hash = ?", arguments: [hash]) {
-                    idMap[srcID] = existingID
-                    continue
-                }
                 let srcDedupKey: String = (hasDedupKey ? (row["dedup_key"] as String?) : nil) ?? hash
                 let srcDupCount: Int = (hasDupCount ? (row["duplicate_count"] as Int?) : nil) ?? 0
-                idMap[srcID] = srcID
                 try db.execute(
                     sql: """
                     INSERT OR IGNORE INTO clip_items (
@@ -1239,19 +1228,20 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
                     ]
                 )
                 if db.changesCount > 0 {
+                    insertedItemIDs.insert(srcID)
                     importedItems += 1
                 }
             }
 
             for row in srcReps {
                 let srcItemID: String = row["item_id"]
-                guard let mappedID = idMap[srcItemID], mappedID == srcItemID else { continue }
+                guard insertedItemIDs.contains(srcItemID) else { continue }
                 try db.execute(
                     sql: """
                     INSERT INTO clip_representations (item_id, uti, inline_data, blob_hash, byte_size)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    arguments: [mappedID, row["uti"], row["inline_data"], row["blob_hash"], row["byte_size"]]
+                    arguments: [srcItemID, row["uti"], row["inline_data"], row["blob_hash"], row["byte_size"]]
                 )
             }
 
@@ -1271,14 +1261,22 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
             for row in srcBoardItems {
                 let boardID: String = row["pinboard_id"]
                 let srcItemID: String = row["item_id"]
-                guard let mappedID = idMap[srcItemID] else { continue }
                 try db.execute(
                     sql: """
                     INSERT OR IGNORE INTO pinboard_items (pinboard_id, item_id, sort_order, pinned_at)
                     VALUES (?, ?, ?, ?)
                     """,
-                    arguments: [boardID, mappedID, row["sort_order"], row["pinned_at"]]
+                    arguments: [boardID, srcItemID, row["sort_order"], row["pinned_at"]]
                 )
+            }
+            // Copy the files before committing rows that refer to them.
+            let srcBlobs = stagingDir.appendingPathComponent("Blobs")
+            if fm.fileExists(atPath: srcBlobs.path) {
+                try Self.mergeDirectory(from: srcBlobs, to: blobStore.blobsDirectory)
+            }
+            let srcThumbs = stagingDir.appendingPathComponent("Thumbnails")
+            if fm.fileExists(atPath: srcThumbs.path) {
+                try Self.mergeDirectory(from: srcThumbs, to: blobStore.thumbnailsDirectory)
             }
         }
 
@@ -1286,7 +1284,7 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
     }
 
     private func cleanupOrphanFiles() throws -> (blobs: Int, thumbnails: Int) {
-        let (referencedBlobs, referencedThumbs) = try dbPool.read { db -> (Set<String>, Set<String>) in
+        try dbPool.writeWithoutTransaction { db in
             let blobs = try String.fetchAll(
                 db,
                 sql: "SELECT DISTINCT blob_hash FROM clip_representations WHERE blob_hash IS NOT NULL"
@@ -1305,12 +1303,10 @@ public final class DatabaseManager: ClipStorageProtocol, Sendable {
                 if let lp = meta.linkThumbnailPath { thumbs.insert(lp) }
                 if let fp = meta.linkFaviconPath { thumbs.insert(fp) }
             }
-            return (Set(blobs), thumbs)
+            let deletedBlobs = try blobStore.deleteBlobs(excluding: Set(blobs))
+            let deletedThumbs = try blobStore.deleteThumbnails(excluding: thumbs)
+            return (deletedBlobs, deletedThumbs)
         }
-
-        let deletedBlobs = try blobStore.deleteBlobs(excluding: referencedBlobs)
-        let deletedThumbs = try blobStore.deleteThumbnails(excluding: referencedThumbs)
-        return (deletedBlobs, deletedThumbs)
     }
 
     private static func fileSize(at url: URL) -> Int64 {

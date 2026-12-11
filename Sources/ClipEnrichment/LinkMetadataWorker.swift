@@ -17,11 +17,20 @@ public struct ParsedHTMLMetadata: Sendable, Equatable {
 public final class LinkMetadataWorker: LinkMetadataServiceProtocol, @unchecked Sendable {
     private let storage: any ClipStorageProtocol
     private let session: URLSession
+    private let isEnabled: @Sendable () -> Bool
     public var onMetadataUpdated: (@Sendable (String) -> Void)?
 
-    public init(storage: any ClipStorageProtocol) {
+    public init(
+        storage: any ClipStorageProtocol,
+        configuration: URLSessionConfiguration = .ephemeral,
+        isEnabled: @escaping @Sendable () -> Bool = { false }
+    ) {
         self.storage = storage
-        let config = URLSessionConfiguration.ephemeral
+        self.isEnabled = isEnabled
+        let config = configuration
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = 6
         config.timeoutIntervalForResource = 8
         config.httpAdditionalHeaders = [
@@ -31,6 +40,7 @@ public final class LinkMetadataWorker: LinkMetadataServiceProtocol, @unchecked S
     }
 
     public func enqueueLinkMetadata(for item: ClipItem, url: URL) {
+        guard isEnabled() else { return }
         let itemID = item.id
         let existingMeta = item.previewMeta
 
@@ -40,27 +50,21 @@ public final class LinkMetadataWorker: LinkMetadataServiceProtocol, @unchecked S
         }
     }
 
+    public func cancelPendingRequests() {
+        session.getAllTasks { tasks in
+            guard !self.isEnabled() else { return }
+            tasks.forEach { $0.cancel() }
+        }
+    }
+
     private func fetchAndPersist(itemID: String, url: URL, existingMeta: PreviewMetadata) async {
         do {
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            request.timeoutInterval = 6
-
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200...399).contains(http.statusCode),
-                  !data.isEmpty else {
+            guard let (data, response) = try await download(from: url, maxBytes: 256 * 1024, allowPrefix: true),
+                  let html = String(data: data, encoding: .utf8)
+                    ?? String(data: data, encoding: .isoLatin1) else {
                 return
             }
-
-            // Cap HTML parse slice to first 256 KB
-            let slice = data.prefix(256 * 1024)
-            guard let html = String(data: slice, encoding: .utf8)
-                ?? String(data: slice, encoding: .isoLatin1) else {
-                return
-            }
-
-            let parsed = Self.parseHTMLMetadata(html: html, baseURL: http.url ?? url)
+            let parsed = Self.parseHTMLMetadata(html: html, baseURL: response.url ?? url)
             var updatedMeta = existingMeta
             if let title = parsed.title, !title.isEmpty {
                 updatedMeta.linkTitle = title
@@ -68,7 +72,7 @@ public final class LinkMetadataWorker: LinkMetadataServiceProtocol, @unchecked S
 
             // Fetch OG thumbnail if available
             if let ogURL = parsed.ogImageURL,
-               let imgData = await downloadSmallData(from: ogURL, maxBytes: 2 * 1024 * 1024),
+               let (imgData, _) = try? await download(from: ogURL, maxBytes: 2 * 1024 * 1024),
                let thumb = ThumbnailGenerator.generateThumbnail(from: imgData, maxPixelSize: 480) {
                 let filename = "link-\(itemID).jpg"
                 if let saved = try? storage.saveThumbnailData(thumb.jpegData, filename: filename) {
@@ -78,7 +82,7 @@ public final class LinkMetadataWorker: LinkMetadataServiceProtocol, @unchecked S
 
             // Fetch Favicon if available
             if let favURL = parsed.faviconURL,
-               let favData = await downloadSmallData(from: favURL, maxBytes: 256 * 1024),
+               let (favData, _) = try? await download(from: favURL, maxBytes: 256 * 1024),
                let thumb = ThumbnailGenerator.generateThumbnail(from: favData, maxPixelSize: 64) {
                 let filename = "fav-\(itemID).jpg"
                 if let saved = try? storage.saveThumbnailData(thumb.jpegData, filename: filename) {
@@ -86,6 +90,7 @@ public final class LinkMetadataWorker: LinkMetadataServiceProtocol, @unchecked S
                 }
             }
 
+            guard isEnabled() else { return }
             try storage.updateLinkMetadata(
                 itemID: itemID,
                 title: parsed.title,
@@ -97,19 +102,33 @@ public final class LinkMetadataWorker: LinkMetadataServiceProtocol, @unchecked S
         }
     }
 
-    private func downloadSmallData(from url: URL, maxBytes: Int) async -> Data? {
-        do {
-            let (data, response) = try await session.data(from: url)
-            guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  !data.isEmpty,
-                  data.count <= maxBytes else {
-                return nil
-            }
-            return data
-        } catch {
+    private func download(
+        from url: URL,
+        maxBytes: Int,
+        allowPrefix: Bool = false
+    ) async throws -> (Data, HTTPURLResponse)? {
+        guard isEnabled(), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.user == nil, url.password == nil else { return nil }
+        let (bytes, response) = try await session.bytes(from: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            bytes.task.cancel()
             return nil
         }
+        if !allowPrefix && response.expectedContentLength > Int64(maxBytes) {
+            bytes.task.cancel()
+            return nil
+        }
+
+        var data = Data()
+        for try await byte in bytes {
+            if data.count == maxBytes {
+                bytes.task.cancel()
+                return allowPrefix && isEnabled() ? (data, http) : nil
+            }
+            data.append(byte)
+        }
+        guard !data.isEmpty, isEnabled() else { return nil }
+        return (data, http)
     }
 
     public static func parseHTMLMetadata(html: String, baseURL: URL) -> ParsedHTMLMetadata {

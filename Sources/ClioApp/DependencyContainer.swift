@@ -33,9 +33,11 @@ final class DependencyContainer {
         self.storage = try DatabaseManager()
         self.privacyGuard = PrivacyGuard(ignoredBundleIDs: initialSettings.ignoredBundleIDs)
         self.ocrWorker = VisionOCRWorker(storage: storage)
-        self.linkWorker = LinkMetadataWorker(storage: storage)
-
         let storeRef = self.settingsStore
+        self.linkWorker = LinkMetadataWorker(
+            storage: storage,
+            isEnabled: { storeRef.current.fetchLinkPreviews }
+        )
         self.monitor = PasteboardMonitor(
             storage: storage,
             privacyGuard: privacyGuard,
@@ -76,6 +78,13 @@ final class DependencyContainer {
             storage: storage,
             onToggleShelf: { [weak shelf] in
                 shelf?.toggle()
+            },
+            isScreenSharingModeEnabled: { [weak shelf] in
+                shelf?.isScreenSharingModeEnabled ?? false
+            },
+            onToggleScreenSharingMode: { [weak shelf] in
+                guard let shelf else { return }
+                shelf.setScreenSharingModeEnabled(!shelf.isScreenSharingModeEnabled)
             },
             onOpenSettings: { [weak settingsWin] in
                 settingsWin?.show()
@@ -123,9 +132,11 @@ final class DependencyContainer {
 
         // Propagate live settings changes to services
         let executor = self.pasteExecutor
+        let linkWorker = self.linkWorker
         let storageRef = self.storage
         self.settingsStore.onChange = { [weak self, weak shelf] updated in
             guardEngine.setIgnoredBundleIDs(updated.ignoredBundleIDs)
+            if !updated.fetchLinkPreviews { linkWorker.cancelPendingRequests() }
             executor.pasteDelayMilliseconds = updated.pasteDelayMilliseconds
             executor.moveToTopOnPaste = updated.moveToTopOnPaste
             let newHotKey = updated.toggleShelfHotKey

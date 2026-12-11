@@ -98,6 +98,13 @@ public final class ShelfWindowController: NSObject {
         setupKeyHandling()
     }
 
+    public private(set) var isScreenSharingModeEnabled = false
+
+    public func setScreenSharingModeEnabled(_ enabled: Bool) {
+        isScreenSharingModeEnabled = enabled
+        if enabled { hideImmediately() }
+    }
+
     public func setHideFromScreenCapture(_ hide: Bool) {
         panel.sharingType = hide ? .none : .readOnly
     }
@@ -502,6 +509,7 @@ public final class ShelfWindowController: NSObject {
     }
 
     public func show() {
+        guard !isScreenSharingModeEnabled else { return }
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousFrontmostApp = front
@@ -806,7 +814,7 @@ public final class ShelfWindowController: NSObject {
         }
     }
 
-    private func hideImmediatelyForPaste() {
+    private func hideImmediately() {
         quickLookController.closeIfVisible()
         removeMonitors()
         isCommandHeld = false
@@ -822,8 +830,9 @@ public final class ShelfWindowController: NSObject {
         let performPaste: @MainActor () -> Void = { [weak self] in
             guard let self else { return }
             self.isAnimatingPaste = false
+            guard !self.isScreenSharingModeEnabled else { return }
             // Order out synchronously before handing focus back so CGEvent Cmd+V always lands in targetApp
-            self.hideImmediatelyForPaste()
+            self.hideImmediately()
             for case let c as ClipCardViewItem in self.collectionView.visibleItems() {
                 c.resetPasteAnimationState()
             }

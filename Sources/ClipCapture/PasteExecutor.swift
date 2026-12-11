@@ -42,10 +42,14 @@ public final class PasteExecutor: @unchecked Sendable {
         mode: PasteMode,
         simulatePaste: Bool,
         targetApplication: NSRunningApplication?,
+        pasteboard: NSPasteboard = .general,
         completion: (@MainActor (PasteResult) -> Void)? = nil
     ) {
+        let writtenChangeCount: Int
         do {
-            try writeToPasteboard(item: item, mode: mode)
+            try writeToPasteboard(item: item, mode: mode, pasteboard: pasteboard)
+            writtenChangeCount = pasteboard.changeCount
+            monitor?.markInternalChangeCount(writtenChangeCount)
             if moveToTopOnPaste {
                 try? storage.touchItem(id: item.id, at: Date().timeIntervalSince1970)
             }
@@ -75,54 +79,66 @@ public final class PasteExecutor: @unchecked Sendable {
 
         let delayMs = max(30, min(pasteDelayMilliseconds, 250))
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+            guard pasteboard.changeCount == writtenChangeCount else {
+                completion?(.failed("剪贴板已被其他应用更新，已取消直贴"))
+                return
+            }
             let success = Self.postCommandV()
             completion?(success ? .pasted : .failed("CGEvent 模拟粘贴失败"))
         }
     }
 
+    private enum PasteboardError: LocalizedError {
+        case unavailable
+        case writeFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .unavailable: return "无法读取这条剪贴板历史的内容"
+            case .writeFailed: return "无法写入系统剪贴板"
+            }
+        }
+    }
+
     @MainActor
-    private func writeToPasteboard(item: ClipItem, mode: PasteMode) throws {
-        let pb = NSPasteboard.general
-        pb.clearContents()
+    private func writeToPasteboard(item: ClipItem, mode: PasteMode, pasteboard: NSPasteboard) throws {
+        let payload = try preparePasteboardItems(for: item, mode: mode)
+        pasteboard.clearContents()
+        guard pasteboard.writeObjects(payload) else { throw PasteboardError.writeFailed }
+    }
 
+    @MainActor
+    private func preparePasteboardItems(for item: ClipItem, mode: PasteMode) throws -> [NSPasteboardItem] {
         let internalType = NSPasteboard.PasteboardType(ClioConstants.internalSourceUTI)
-
-        switch mode {
-        case .plainText:
-            let text = item.plainText ?? item.title
-            pb.setString(text, forType: .string)
-            pb.setData(Data([1]), forType: internalType)
-
-        case .originalFormat:
-            let reps = try storage.fetchRepresentations(forItemID: item.id)
-
-            if item.contentType == .file, let paths = item.previewMeta.filePaths, !paths.isEmpty {
-                let urls = paths.map { URL(fileURLWithPath: $0) as NSURL }
-                pb.writeObjects(urls)
-                pb.setData(Data([1]), forType: internalType)
-            } else if !reps.isEmpty {
-                let pbItem = NSPasteboardItem()
-                var wroteAny = false
-                for rep in reps {
-                    if let data = try storage.loadRepresentationData(rep) {
-                        pbItem.setData(data, forType: NSPasteboard.PasteboardType(rep.uti))
-                        wroteAny = true
-                    }
+        if mode == .originalFormat, item.contentType == .file,
+           let paths = item.previewMeta.filePaths, !paths.isEmpty {
+            return try paths.map { path in
+                let file = NSPasteboardItem()
+                let url = URL(fileURLWithPath: path)
+                guard file.setString(url.absoluteString, forType: .fileURL),
+                      file.setData(Data([1]), forType: internalType) else {
+                    throw PasteboardError.unavailable
                 }
-                pbItem.setData(Data([1]), forType: internalType)
-                if wroteAny {
-                    pb.writeObjects([pbItem])
-                } else if let text = item.plainText {
-                    pb.setString(text, forType: .string)
-                    pb.setData(Data([1]), forType: internalType)
-                }
-            } else if let text = item.plainText {
-                pb.setString(text, forType: .string)
-                pb.setData(Data([1]), forType: internalType)
+                return file
             }
         }
 
-        monitor?.markInternalChangeCount(pb.changeCount)
+        let prepared = NSPasteboardItem()
+        if mode == .originalFormat {
+            for representation in try storage.fetchRepresentations(forItemID: item.id) {
+                if let data = try storage.loadRepresentationData(representation) {
+                    let type = NSPasteboard.PasteboardType(representation.uti)
+                    guard prepared.setData(data, forType: type) else { throw PasteboardError.unavailable }
+                }
+            }
+        }
+
+        if prepared.types.isEmpty {
+            let text = mode == .plainText ? item.plainText ?? item.title : item.plainText
+            guard let text, prepared.setString(text, forType: .string) else { throw PasteboardError.unavailable }
+        }
+        guard prepared.setData(Data([1]), forType: internalType) else { throw PasteboardError.unavailable }
+        return [prepared]
     }
 
     /// Maccy-verified HID tap Cmd+V injection (reliable across browsers, Electron, terminals & native inputs).
